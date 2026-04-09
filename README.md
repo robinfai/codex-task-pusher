@@ -29,6 +29,7 @@ printf '%s\n' "Implement the feature end to end" | \
 ## Runtime Output And Manual Input
 
 - Progress events are printed to `stderr` while the run is active.
+- Main worker text is streamed to `stderr` during active worker turns, grouped by newline and a short quiet window.
 - Final summary is printed to `stdout`.
 - When the initial task is provided via `--task "<text>"`, you can type extra lines into stdin while the process is running.
 - Each non-empty line is queued as a supplemental instruction for the main worker agent and is attached to the next worker prompt.
