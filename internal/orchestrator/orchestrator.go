@@ -46,6 +46,7 @@ const (
 	EventRunStarted          EventKind = "run_started"
 	EventRoundStarted        EventKind = "round_started"
 	EventWorkerStarted       EventKind = "worker_started"
+	EventWorkerMessageDelta  EventKind = "worker_message_delta"
 	EventUserMessageQueued   EventKind = "user_message_queued"
 	EventWorkerTurnCompleted EventKind = "worker_turn_completed"
 	EventAnalyzerStarted     EventKind = "analyzer_started"
@@ -54,6 +55,8 @@ const (
 	EventQuitRequested       EventKind = "quit_requested"
 	EventRunFinished         EventKind = "run_finished"
 )
+
+var workerMessageQuietPeriod = 150 * time.Millisecond
 
 type Event struct {
 	Kind              EventKind     `json:"kind"`
@@ -125,6 +128,10 @@ var (
 	writeJSONFunc = writeJSON
 	tempDirFunc   = os.TempDir
 )
+
+type workerUpdateSubscriber interface {
+	SubscribeSessionUpdates(sessionID string) (cancel func(), updates <-chan acp.SessionUpdate)
+}
 
 func Run(ctx context.Context, opts Options) (Result, error) {
 	if opts.MaxRounds <= 0 {
@@ -310,7 +317,14 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		workerStarted.Message = promptPreview(promptText)
 		emit(opts.EventSink, workerStarted)
 
-		workerTurn, err := worker.Prompt(ctx, workerSession.ID, []acp.ContentBlock{{Type: "text", Text: promptText}})
+		emitWorkerDelta := func(text string) {
+			event := newProgressEvent(EventWorkerMessageDelta, runID, round, "worker", promptPreview(text), runDir, meta.StartedAt, queuedInputCount(opts.InteractiveInput))
+			event.Message = text
+			event.AssistantRole = "worker"
+			emit(opts.EventSink, event)
+		}
+
+		workerTurn, err := promptWorkerWithStreaming(ctx, worker, workerSession.ID, promptText, emitWorkerDelta)
 		if err != nil {
 			return failRun(round, fmt.Errorf("worker prompt round %d: %w", round, err))
 		}
@@ -517,6 +531,120 @@ func summarizeToolCalls(toolCalls []acp.ToolCallRecord) []analyzer.ToolCallSumma
 		})
 	}
 	return summary
+}
+
+func promptWorkerWithStreaming(
+	ctx context.Context,
+	worker acp.Runner,
+	sessionID string,
+	promptText string,
+	emitDelta func(string),
+) (*acp.TurnResult, error) {
+	subscriber, ok := worker.(workerUpdateSubscriber)
+	if !ok {
+		return worker.Prompt(ctx, sessionID, []acp.ContentBlock{{Type: "text", Text: promptText}})
+	}
+
+	cancelSub, updates := subscriber.SubscribeSessionUpdates(sessionID)
+	defer cancelSub()
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		relayWorkerMessageDeltas(stop, updates, emitDelta)
+	}()
+
+	turn, err := worker.Prompt(ctx, sessionID, []acp.ContentBlock{{Type: "text", Text: promptText}})
+	close(stop)
+	<-done
+	return turn, err
+}
+
+func relayWorkerMessageDeltas(stop <-chan struct{}, updates <-chan acp.SessionUpdate, emit func(string)) {
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	var timerC <-chan time.Time
+	var pending strings.Builder
+
+	stopTimer := func() {
+		if timerC == nil {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerC = nil
+	}
+
+	flush := func() {
+		text := strings.TrimSuffix(pending.String(), "\r")
+		if strings.TrimSpace(text) != "" {
+			emit(text)
+		}
+		pending.Reset()
+		stopTimer()
+	}
+
+	schedule := func() {
+		if pending.Len() == 0 {
+			stopTimer()
+			return
+		}
+		stopTimer()
+		timer.Reset(workerMessageQuietPeriod)
+		timerC = timer.C
+	}
+
+	handleUpdate := func(update acp.SessionUpdate) {
+		chunk, ok := acp.ExtractTextChunk(update.Payload)
+		if !ok {
+			return
+		}
+		pending.WriteString(chunk)
+		for {
+			current := pending.String()
+			idx := strings.IndexByte(current, '\n')
+			if idx < 0 {
+				schedule()
+				return
+			}
+
+			line := strings.TrimSuffix(current[:idx], "\r")
+			if strings.TrimSpace(line) != "" {
+				emit(line)
+			}
+			pending.Reset()
+			pending.WriteString(current[idx+1:])
+		}
+	}
+
+	for {
+		select {
+		case <-stop:
+			for {
+				select {
+				case update := <-updates:
+					handleUpdate(update)
+				default:
+					flush()
+					return
+				}
+			}
+		case update := <-updates:
+			handleUpdate(update)
+		case <-timerC:
+			flush()
+		}
+	}
 }
 
 func resolveAnalyzerDecision(ctx context.Context, opts Options, round int, roundsDir string, input analyzer.RoundInput, analyzerTurnPath string, analyzerTurn *acp.TurnResult) (analyzer.Decision, bool, error) {

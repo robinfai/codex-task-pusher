@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/robinfai/codex-task-pusher/internal/acp"
@@ -51,6 +53,17 @@ type fakeRunner struct {
 	modeCalls   []string
 	raw         io.Writer
 	promptErr   error
+
+	streamedUpdates []scriptedSessionUpdate
+
+	subMu     sync.Mutex
+	nextSubID int
+	subs      map[int]chan acp.SessionUpdate
+}
+
+type scriptedSessionUpdate struct {
+	After  time.Duration
+	Update acp.SessionUpdate
 }
 
 type scriptedInput struct {
@@ -124,6 +137,13 @@ func (f *fakeRunner) Prompt(ctx context.Context, sessionID string, prompt []acp.
 		_, _ = io.WriteString(f.raw, `{"method":"session/prompt"}`+"\n")
 	}
 
+	for _, scripted := range f.streamedUpdates {
+		if scripted.After > 0 {
+			time.Sleep(scripted.After)
+		}
+		f.publishStreamUpdate(scripted.Update)
+	}
+
 	if f.promptErr != nil {
 		return nil, f.promptErr
 	}
@@ -143,6 +163,47 @@ func (f *fakeRunner) CloseSession(ctx context.Context, sessionID string) error {
 
 func (f *fakeRunner) Close() error {
 	return nil
+}
+
+func (f *fakeRunner) SubscribeSessionUpdates(sessionID string) (func(), <-chan acp.SessionUpdate) {
+	f.subMu.Lock()
+	defer f.subMu.Unlock()
+
+	f.nextSubID++
+	id := f.nextSubID
+	ch := make(chan acp.SessionUpdate, len(f.streamedUpdates)+1)
+	if f.subs == nil {
+		f.subs = make(map[int]chan acp.SessionUpdate)
+	}
+	f.subs[id] = ch
+	return func() {
+		f.subMu.Lock()
+		delete(f.subs, id)
+		f.subMu.Unlock()
+	}, ch
+}
+
+func (f *fakeRunner) publishStreamUpdate(update acp.SessionUpdate) {
+	f.subMu.Lock()
+	targets := make([]chan acp.SessionUpdate, 0, len(f.subs))
+	for _, ch := range f.subs {
+		targets = append(targets, ch)
+	}
+	f.subMu.Unlock()
+
+	for _, ch := range targets {
+		ch <- update
+	}
+}
+
+func textChunkUpdate(sessionID, text string) acp.SessionUpdate {
+	return acp.SessionUpdate{
+		SessionID: sessionID,
+		Payload: acp.SessionUpdatePayload{
+			Name:    "agent_message_chunk",
+			Content: json.RawMessage(fmt.Sprintf(`{"type":"text","text":%q}`, text)),
+		},
+	}
 }
 
 func TestRunContinuesUntilAnalyzerStopsCompleted(t *testing.T) {
@@ -219,6 +280,131 @@ func TestRunContinuesUntilAnalyzerStopsCompleted(t *testing.T) {
 
 	saved := loadSavedRunResult(t, result.RunDir)
 	assertSavedRunResult(t, saved, result, "analyzer_stop", analyzer.DecisionStop, "")
+}
+
+func TestRunEmitsWorkerStreamingDeltaEvents(t *testing.T) {
+	t.Parallel()
+
+	originalQuietPeriod := workerMessageQuietPeriod
+	workerMessageQuietPeriod = 10 * time.Millisecond
+	t.Cleanup(func() {
+		workerMessageQuietPeriod = originalQuietPeriod
+	})
+
+	var events []Event
+	worker := &fakeRunner{
+		session: acp.SessionInfo{ID: "worker"},
+		streamedUpdates: []scriptedSessionUpdate{
+			{Update: textChunkUpdate("worker", "Inspecting orchestrator event flow\n")},
+			{After: 20 * time.Millisecond, Update: textChunkUpdate("worker", "Wiring quiet-window flush")},
+		},
+		turns: []acp.TurnResult{
+			{SessionID: "worker", FinalText: "Inspecting orchestrator event flow\nWiring quiet-window flush", StopReason: "end_turn"},
+		},
+	}
+
+	_, err := Run(context.Background(), Options{
+		CWD:       "/tmp/project",
+		Task:      "Build the task pusher.",
+		MaxRounds: 1,
+		StateDir:  t.TempDir(),
+		EventSink: func(event Event) {
+			events = append(events, event)
+		},
+		WorkerFactory: (&fakeRunnerFactory{runners: []*fakeRunner{worker}}).New,
+		AnalyzerFactory: (&fakeRunnerFactory{runners: []*fakeRunner{
+			{session: acp.SessionInfo{ID: "analyzer"}, turns: []acp.TurnResult{{FinalText: `{"decision":"stop","completed":true,"reason":"Done.","next_prompt":"","final_summary":"Finished."}`, StopReason: "end_turn"}}},
+		}}).New,
+	})
+	if err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	var got []EventKind
+	for _, event := range events {
+		got = append(got, event.Kind)
+	}
+	want := []EventKind{
+		EventRunStarted,
+		EventRoundStarted,
+		EventWorkerStarted,
+		EventWorkerMessageDelta,
+		EventWorkerMessageDelta,
+		EventWorkerTurnCompleted,
+		EventAnalyzerStarted,
+		EventAnalyzerDecision,
+		EventRunFinished,
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("event order = %v, want %v", got, want)
+	}
+
+	var deltas []Event
+	for _, event := range events {
+		if event.Kind == EventWorkerMessageDelta {
+			deltas = append(deltas, event)
+		}
+	}
+	if len(deltas) != 2 {
+		t.Fatalf("delta count = %d, want 2", len(deltas))
+	}
+	if deltas[0].Message != "Inspecting orchestrator event flow" {
+		t.Fatalf("first delta = %q", deltas[0].Message)
+	}
+	if deltas[1].Message != "Wiring quiet-window flush" {
+		t.Fatalf("second delta = %q", deltas[1].Message)
+	}
+
+	workerCompleted := findEvent(t, events, EventWorkerTurnCompleted)
+	if workerCompleted.FullMessage != "Inspecting orchestrator event flow\nWiring quiet-window flush" {
+		t.Fatalf("worker full message = %q", workerCompleted.FullMessage)
+	}
+}
+
+func TestRunFlushesWorkerStreamingBufferOnPromptError(t *testing.T) {
+	t.Parallel()
+
+	originalQuietPeriod := workerMessageQuietPeriod
+	workerMessageQuietPeriod = time.Hour
+	t.Cleanup(func() {
+		workerMessageQuietPeriod = originalQuietPeriod
+	})
+
+	var events []Event
+	_, err := Run(context.Background(), Options{
+		CWD:       "/tmp/project",
+		Task:      "Build the task pusher.",
+		MaxRounds: 1,
+		StateDir:  t.TempDir(),
+		EventSink: func(event Event) {
+			events = append(events, event)
+		},
+		WorkerFactory: (&fakeRunnerFactory{runners: []*fakeRunner{
+			{
+				session: acp.SessionInfo{ID: "worker"},
+				streamedUpdates: []scriptedSessionUpdate{
+					{Update: textChunkUpdate("worker", "partial worker line")},
+				},
+				promptErr: fmt.Errorf("prompt failed"),
+			},
+		}}).New,
+		AnalyzerFactory: (&fakeRunnerFactory{runners: []*fakeRunner{
+			{session: acp.SessionInfo{ID: "analyzer"}},
+		}}).New,
+	})
+	if err == nil {
+		t.Fatal("Run succeeded, want error")
+	}
+
+	var delta Event
+	for _, event := range events {
+		if event.Kind == EventWorkerMessageDelta {
+			delta = event
+		}
+	}
+	if delta.Message != "partial worker line" {
+		t.Fatalf("delta message = %q, want flushed partial worker line", delta.Message)
+	}
 }
 
 func TestRunStopsIncompleteWhenAnalyzerSaysStop(t *testing.T) {
