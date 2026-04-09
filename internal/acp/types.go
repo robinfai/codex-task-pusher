@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -75,6 +76,46 @@ type TurnResult struct {
 	FinalText  string           `json:"finalText,omitempty"`
 	ToolCalls  []ToolCallRecord `json:"toolCalls,omitempty"`
 	Usage      *Usage           `json:"usage,omitempty"`
+}
+
+type SessionUpdate struct {
+	SessionID string
+	Payload   SessionUpdatePayload
+}
+
+type SessionUpdatePayload struct {
+	Name       string          `json:"sessionUpdate"`
+	ToolCallID string          `json:"toolCallId,omitempty"`
+	Title      string          `json:"title,omitempty"`
+	Kind       string          `json:"kind,omitempty"`
+	Status     string          `json:"status,omitempty"`
+	Content    json.RawMessage `json:"content,omitempty"`
+	RawInput   json.RawMessage `json:"rawInput,omitempty"`
+	RawOutput  json.RawMessage `json:"rawOutput,omitempty"`
+	Used       int             `json:"used,omitempty"`
+	Size       int             `json:"size,omitempty"`
+}
+
+type SessionUpdateSubscriber interface {
+	SubscribeSessionUpdates(sessionID string) (cancel func(), updates <-chan SessionUpdate)
+}
+
+func ExtractTextChunk(update SessionUpdatePayload) (string, bool) {
+	if update.Name != "agent_message_chunk" {
+		return "", false
+	}
+
+	var content struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(update.Content, &content); err != nil {
+		return "", false
+	}
+	if content.Type != "text" || content.Text == "" {
+		return "", false
+	}
+	return content.Text, true
 }
 
 type SessionSettings struct {

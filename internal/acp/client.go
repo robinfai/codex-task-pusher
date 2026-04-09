@@ -99,30 +99,12 @@ func (b *tailBuffer) String() string {
 
 type subscription struct {
 	sessionID string
-	ch        chan sessionUpdateEnvelope
-}
-
-type sessionUpdateEnvelope struct {
-	SessionID string
-	Update    sessionUpdatePayload
-}
-
-type sessionUpdatePayload struct {
-	SessionUpdate string          `json:"sessionUpdate"`
-	ToolCallID    string          `json:"toolCallId,omitempty"`
-	Title         string          `json:"title,omitempty"`
-	Kind          string          `json:"kind,omitempty"`
-	Status        string          `json:"status,omitempty"`
-	Content       json.RawMessage `json:"content,omitempty"`
-	RawInput      json.RawMessage `json:"rawInput,omitempty"`
-	RawOutput     json.RawMessage `json:"rawOutput,omitempty"`
-	Used          int             `json:"used,omitempty"`
-	Size          int             `json:"size,omitempty"`
+	ch        chan SessionUpdate
 }
 
 type sessionUpdateParams struct {
 	SessionID string               `json:"sessionId"`
-	Update    sessionUpdatePayload `json:"update"`
+	Update    SessionUpdatePayload `json:"update"`
 }
 
 type promptResponse struct {
@@ -368,7 +350,7 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, prompt []ContentB
 	for {
 		select {
 		case update := <-updates:
-			mergeTurn(turn, update.Update)
+			mergeTurn(turn, update.Payload)
 			if responseReceived {
 				startQuietTimer()
 			}
@@ -417,6 +399,13 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 	return c.call(ctx, "session/close", map[string]any{
 		"sessionId": sessionID,
 	}, &result)
+}
+
+func (c *Client) SubscribeSessionUpdates(sessionID string) (cancel func(), updates <-chan SessionUpdate) {
+	subID, ch := c.subscribe(sessionID)
+	return func() {
+		c.unsubscribe(subID)
+	}, ch
 }
 
 func (c *Client) call(ctx context.Context, method string, params any, result any) error {
@@ -471,13 +460,13 @@ func (c *Client) nextRequestID() int64 {
 	return c.nextID
 }
 
-func (c *Client) subscribe(sessionID string) (int, <-chan sessionUpdateEnvelope) {
+func (c *Client) subscribe(sessionID string) (int, <-chan SessionUpdate) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.subSeq++
 	id := c.subSeq
-	ch := make(chan sessionUpdateEnvelope, 128)
+	ch := make(chan SessionUpdate, 128)
 	c.subs[id] = subscription{sessionID: sessionID, ch: ch}
 	return id, ch
 }
@@ -554,7 +543,7 @@ func (c *Client) readLoop(stdout io.Reader) {
 					c.failPending(c.streamClosedError())
 					return
 				}
-				c.publishUpdate(sessionUpdateEnvelope{SessionID: params.SessionID, Update: params.Update})
+				c.publishUpdate(SessionUpdate{SessionID: params.SessionID, Payload: params.Update})
 			}
 			continue
 		}
@@ -606,9 +595,9 @@ func (c *Client) streamClosedError() error {
 	return io.EOF
 }
 
-func (c *Client) publishUpdate(update sessionUpdateEnvelope) {
+func (c *Client) publishUpdate(update SessionUpdate) {
 	c.mu.Lock()
-	targets := make([]chan sessionUpdateEnvelope, 0, len(c.subs))
+	targets := make([]chan SessionUpdate, 0, len(c.subs))
 	for _, sub := range c.subs {
 		if sub.sessionID == update.SessionID {
 			targets = append(targets, sub.ch)
@@ -719,8 +708,8 @@ func sendRPCResponse(ch chan rpcResponse, response rpcResponse) {
 	}
 }
 
-func mergeTurn(turn *TurnResult, update sessionUpdatePayload) {
-	switch update.SessionUpdate {
+func mergeTurn(turn *TurnResult, update SessionUpdatePayload) {
+	switch update.Name {
 	case "agent_message_chunk":
 		var content struct {
 			Type string `json:"type"`

@@ -135,6 +135,74 @@ func TestClientPromptCollectsStructuredTurn(t *testing.T) {
 	}
 }
 
+func TestClientSessionUpdatesCanBeObservedDuringPrompt(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Start(ctx, ClientOptions{
+		Command:            helperCommand(t, "prompt"),
+		PermissionStrategy: PermissionAutoApprove,
+	})
+	if err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
+	defer client.Close()
+
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize returned error: %v", err)
+	}
+
+	session, err := client.NewSession(ctx, NewSessionParams{CWD: "/tmp/project"})
+	if err != nil {
+		t.Fatalf("NewSession returned error: %v", err)
+	}
+
+	subscriber, ok := any(client).(SessionUpdateSubscriber)
+	if !ok {
+		t.Fatal("client should implement SessionUpdateSubscriber")
+	}
+
+	cancelSub, updates := subscriber.SubscribeSessionUpdates(session.ID)
+	defer cancelSub()
+
+	turnCh := make(chan *TurnResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		turn, err := client.Prompt(ctx, session.ID, []ContentBlock{{Type: "text", Text: "Build the task pusher."}})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		turnCh <- turn
+	}()
+
+	var chunks []string
+	deadline := time.After(2 * time.Second)
+	for len(chunks) < 2 {
+		select {
+		case update := <-updates:
+			chunk, ok := ExtractTextChunk(update.Payload)
+			if ok {
+				chunks = append(chunks, chunk)
+			}
+		case err := <-errCh:
+			t.Fatalf("Prompt returned error: %v", err)
+		case <-deadline:
+			t.Fatalf("timed out waiting for streamed chunks; got %v", chunks)
+		}
+	}
+
+	turn := <-turnCh
+	if got, want := strings.Join(chunks, ""), "Implementation finished."; got != want {
+		t.Fatalf("streamed chunks = %q, want %q", got, want)
+	}
+	if turn.FinalText != "Implementation finished." {
+		t.Fatalf("final text = %q", turn.FinalText)
+	}
+}
+
 func TestClientPromptCollectsUpdatesArrivingAfterPromptResponse(t *testing.T) {
 	t.Parallel()
 
@@ -293,8 +361,8 @@ func TestClientInitializeIncludesAgentStderrWhenStreamCloses(t *testing.T) {
 func TestPublishUpdateDoesNotBlockOnSlowSubscriber(t *testing.T) {
 	t.Parallel()
 
-	slow := make(chan sessionUpdateEnvelope, 1)
-	slow <- sessionUpdateEnvelope{SessionID: "session-1"}
+	slow := make(chan SessionUpdate, 1)
+	slow <- SessionUpdate{SessionID: "session-1"}
 
 	client := &Client{
 		subs: map[int]subscription{
@@ -304,9 +372,9 @@ func TestPublishUpdateDoesNotBlockOnSlowSubscriber(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		client.publishUpdate(sessionUpdateEnvelope{
+		client.publishUpdate(SessionUpdate{
 			SessionID: "session-1",
-			Update:    sessionUpdatePayload{SessionUpdate: "assistant_message"},
+			Payload:   SessionUpdatePayload{Name: "assistant_message"},
 		})
 		close(done)
 	}()
@@ -383,7 +451,7 @@ func TestUnsubscribeDoesNotCloseChannelHeldByPublisher(t *testing.T) {
 		}
 	}()
 
-	sub.ch <- sessionUpdateEnvelope{SessionID: "session-1"}
+	sub.ch <- SessionUpdate{SessionID: "session-1"}
 }
 
 func helperCommand(t *testing.T, scenario string) CommandSpec {
