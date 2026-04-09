@@ -1,6 +1,7 @@
 .DS_Store
 /codex-task-pusher
 /.codex-task-pusher/
+/.worktrees/
 /.codex-stask-pusher/
 /.idea/
 /coverage.out
