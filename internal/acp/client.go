@@ -401,6 +401,10 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 	}, &result)
 }
 
+// SubscribeSessionUpdates registers a session-scoped ACP update subscriber.
+// The returned channel is never closed. Cancel removes the subscriber from
+// future fan-out, but updates already published or in flight may still be
+// delivered after Cancel returns.
 func (c *Client) SubscribeSessionUpdates(sessionID string) (cancel func(), updates <-chan SessionUpdate) {
 	subID, ch := c.subscribe(sessionID)
 	return func() {
@@ -711,12 +715,8 @@ func sendRPCResponse(ch chan rpcResponse, response rpcResponse) {
 func mergeTurn(turn *TurnResult, update SessionUpdatePayload) {
 	switch update.Name {
 	case "agent_message_chunk":
-		var content struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		if err := json.Unmarshal(update.Content, &content); err == nil && content.Type == "text" {
-			turn.FinalText += content.Text
+		if chunk, ok := ExtractTextChunk(update); ok {
+			turn.FinalText += chunk
 		}
 	case "tool_call":
 		tool := ensureToolCall(turn, update.ToolCallID)

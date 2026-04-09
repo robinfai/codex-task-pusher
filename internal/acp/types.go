@@ -78,11 +78,13 @@ type TurnResult struct {
 	Usage      *Usage           `json:"usage,omitempty"`
 }
 
+// SessionUpdate is a single ACP session/update event.
 type SessionUpdate struct {
 	SessionID string
 	Payload   SessionUpdatePayload
 }
 
+// SessionUpdatePayload is the ACP session/update payload shape exposed by the client.
 type SessionUpdatePayload struct {
 	Name       string          `json:"sessionUpdate"`
 	ToolCallID string          `json:"toolCallId,omitempty"`
@@ -96,10 +98,12 @@ type SessionUpdatePayload struct {
 	Size       int             `json:"size,omitempty"`
 }
 
+// SessionUpdateSubscriber allows callers to observe ACP session/update messages.
 type SessionUpdateSubscriber interface {
 	SubscribeSessionUpdates(sessionID string) (cancel func(), updates <-chan SessionUpdate)
 }
 
+// ExtractTextChunk returns the text content from an agent_message_chunk update.
 func ExtractTextChunk(update SessionUpdatePayload) (string, bool) {
 	if update.Name != "agent_message_chunk" {
 		return "", false

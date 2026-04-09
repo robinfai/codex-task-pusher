@@ -240,6 +240,77 @@ func TestClientPromptCollectsUpdatesArrivingAfterPromptResponse(t *testing.T) {
 	}
 }
 
+func TestClientSessionUpdatesCanBeObservedAfterPromptResponse(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Start(ctx, ClientOptions{
+		Command:            helperCommand(t, "prompt-response-first"),
+		PermissionStrategy: PermissionAutoApprove,
+	})
+	if err != nil {
+		t.Fatalf("Start returned error: %v", err)
+	}
+	defer client.Close()
+
+	if _, err := client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize returned error: %v", err)
+	}
+
+	session, err := client.NewSession(ctx, NewSessionParams{CWD: "/tmp/project"})
+	if err != nil {
+		t.Fatalf("NewSession returned error: %v", err)
+	}
+
+	subscriber, ok := any(client).(SessionUpdateSubscriber)
+	if !ok {
+		t.Fatal("client should implement SessionUpdateSubscriber")
+	}
+
+	cancelSub, updates := subscriber.SubscribeSessionUpdates(session.ID)
+	defer cancelSub()
+
+	turnCh := make(chan *TurnResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		turn, err := client.Prompt(ctx, session.ID, []ContentBlock{{Type: "text", Text: "Build the task pusher."}})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		turnCh <- turn
+	}()
+
+	var chunks []string
+	deadline := time.After(2 * time.Second)
+	for len(chunks) < 1 {
+		select {
+		case turn := <-turnCh:
+			if turn.FinalText != "Late final text." {
+				t.Fatalf("final text = %q, want late update content", turn.FinalText)
+			}
+			if turn.Usage == nil || turn.Usage.Used != 7 || turn.Usage.Size != 99 {
+				t.Fatalf("usage = %#v, want late usage update", turn.Usage)
+			}
+		case update := <-updates:
+			chunk, ok := ExtractTextChunk(update.Payload)
+			if ok {
+				chunks = append(chunks, chunk)
+			}
+		case err := <-errCh:
+			t.Fatalf("Prompt returned error: %v", err)
+		case <-deadline:
+			t.Fatal("timed out waiting for late session updates")
+		}
+	}
+
+	if got, want := strings.Join(chunks, ""), "Late final text."; got != want {
+		t.Fatalf("streamed chunks = %q, want %q", got, want)
+	}
+}
+
 func TestClientPromptDrainsUpdatesArrivingAfterQuietWindow(t *testing.T) {
 	t.Parallel()
 
