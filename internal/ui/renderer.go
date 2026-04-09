@@ -36,6 +36,7 @@ type Renderer struct {
 	headerRendered   bool
 	headerLineCount  int
 	summaryLineCount int
+	lastStreamedRound int
 	status           liveStatus
 }
 
@@ -216,6 +217,9 @@ func (r *Renderer) summaryLines(event orchestrator.Event) []string {
 	case orchestrator.EventUserMessageQueued:
 		lines = append(lines, r.formatQueuedInput(event))
 		return lines
+	case orchestrator.EventWorkerMessageDelta:
+		lines = append(lines, r.formatWorkerStreaming(event)...)
+		return lines
 	case orchestrator.EventWorkerTurnCompleted:
 		lines = append(lines, r.formatWorkerCompleted(event))
 		return lines
@@ -250,6 +254,12 @@ func (r *Renderer) summaryLines(event orchestrator.Event) []string {
 }
 
 func (r *Renderer) assistantMessageLines(event orchestrator.Event) []string {
+	if event.Kind == orchestrator.EventWorkerMessageDelta && event.Round > 0 {
+		r.lastStreamedRound = event.Round
+	}
+	if event.Kind == orchestrator.EventWorkerTurnCompleted && event.Round > 0 && event.Round == r.lastStreamedRound {
+		return nil
+	}
 	if strings.TrimSpace(event.FullMessage) == "" {
 		return nil
 	}
@@ -319,6 +329,22 @@ func (r *Renderer) formatWorkerCompleted(event orchestrator.Event) string {
 		return fmt.Sprintf("%s (%s): %s", strings.TrimSuffix(label, ":"), event.StopReason, clampPreview(event.Preview, r.width))
 	}
 	return r.prefixLabel(label, clampPreview(event.Preview, r.width))
+}
+
+func (r *Renderer) formatWorkerStreaming(event orchestrator.Event) []string {
+	text := firstNonEmpty(event.Message, event.FullMessage, event.Preview)
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+
+	var lines []string
+	for _, line := range splitLines(text) {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		lines = append(lines, r.prefixLabel(r.workerStreamingLabel(), clampPreview(line, r.width)))
+	}
+	return lines
 }
 
 func (r *Renderer) formatAnalyzerDecision(event orchestrator.Event) string {
@@ -508,6 +534,13 @@ func (r *Renderer) workerCompletedLabel() string {
 		return "Worker 完成:"
 	}
 	return "Worker completed:"
+}
+
+func (r *Renderer) workerStreamingLabel() string {
+	if r.language == "zh" {
+		return "Worker 实时输出:"
+	}
+	return "Worker streaming:"
 }
 
 func (r *Renderer) assistantMessageLabel(role string) string {

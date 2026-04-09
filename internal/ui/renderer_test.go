@@ -114,6 +114,106 @@ func TestPlainRendererOutputsAssistantMessagesAndStructuredLines(t *testing.T) {
 	}
 }
 
+func TestPlainRendererShowsWorkerStreamingLines(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	renderer := NewRenderer(&out, Config{
+		Mode:     ModePlain,
+		Language: "en",
+		IsTTY:    false,
+		Styled:   false,
+		Width:    80,
+	})
+
+	renderer.HandleEvent(orchestrator.Event{Kind: orchestrator.EventWorkerMessageDelta, Round: 2, Message: "Inspecting orchestrator event flow"})
+	renderer.HandleEvent(orchestrator.Event{Kind: orchestrator.EventWorkerMessageDelta, Round: 2, Message: "Wiring quiet-window flush"})
+
+	got := out.String()
+	for _, want := range []string{
+		"Worker streaming: Inspecting orchestrator event flow",
+		"Worker streaming: Wiring quiet-window flush",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("output missing %q\n%s", want, got)
+		}
+	}
+}
+
+func TestWorkerCompletedDoesNotRepeatFullWorkerBodyAfterStreaming(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	renderer := NewRenderer(&out, Config{
+		Mode:     ModePlain,
+		Language: "en",
+		IsTTY:    false,
+		Styled:   false,
+		Width:    80,
+	})
+
+	renderer.HandleEvent(orchestrator.Event{
+		Kind:    orchestrator.EventWorkerMessageDelta,
+		Round:   2,
+		Message: "Implemented the worker output.",
+	})
+	renderer.HandleEvent(orchestrator.Event{
+		Kind:          orchestrator.EventWorkerTurnCompleted,
+		Round:         2,
+		StopReason:    "end_turn",
+		Preview:       "Implemented the worker output. Still polishing the analyzer path.",
+		AssistantRole: "worker",
+		FullMessage:   "Implemented the worker output.\nStill polishing the analyzer path.",
+	})
+
+	got := out.String()
+	if strings.Contains(got, "Worker assistant:") {
+		t.Fatalf("worker full-message block should be suppressed after streaming\n%s", got)
+	}
+	if !strings.Contains(got, "Worker completed (end_turn): Implemented the worker output. Still polishing the analyzer path.") {
+		t.Fatalf("worker completion summary missing\n%s", got)
+	}
+}
+
+func TestLiveRendererAppendsWorkerStreamingLinesBelowHeader(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	renderer := NewRenderer(&out, Config{
+		Mode:     ModeLive,
+		Language: "en",
+		IsTTY:    true,
+		Styled:   true,
+		Width:    80,
+	})
+
+	renderer.HandleEvent(orchestrator.Event{
+		Kind:             orchestrator.EventWorkerStarted,
+		RunID:            "run-1",
+		Round:            3,
+		Phase:            "worker",
+		Preview:          "Implement the renderer",
+		StateDir:         "/tmp/run-1",
+		Elapsed:          42 * time.Second,
+		QueuedInputCount: 2,
+	})
+	renderer.HandleEvent(orchestrator.Event{
+		Kind:    orchestrator.EventWorkerMessageDelta,
+		RunID:   "run-1",
+		Round:   3,
+		Phase:   "worker",
+		Message: "Streaming the latest worker line",
+	})
+
+	got := out.String()
+	if !strings.Contains(got, "Worker streaming: Streaming the latest worker line") {
+		t.Fatalf("live output missing worker streaming line\n%s", got)
+	}
+	if !strings.Contains(got, "\x1b[1;33mRun:\x1b[0m run-1") {
+		t.Fatalf("live output missing header redraw\n%s", got)
+	}
+}
+
 func TestClampPreviewPreservesRunesAndFlattensWhitespace(t *testing.T) {
 	t.Parallel()
 
