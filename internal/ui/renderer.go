@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/robinfai/codex-task-pusher/internal/orchestrator"
@@ -27,17 +28,21 @@ type Config struct {
 }
 
 type Renderer struct {
-	w                io.Writer
-	mode             Mode
-	language         string
-	verbose          bool
-	styled           bool
-	width            int
-	headerRendered   bool
-	headerLineCount  int
-	summaryLineCount int
+	mu                sync.Mutex
+	w                 io.Writer
+	mode              Mode
+	language          string
+	verbose           bool
+	styled            bool
+	width             int
+	headerRendered    bool
+	headerLineCount   int
+	summaryLineCount  int
 	lastStreamedRound int
-	status           liveStatus
+	status            liveStatus
+	pendingBody       strings.Builder
+	lastBodyUpdate    time.Time
+	bodyFlushTimer    *time.Timer
 }
 
 type liveStatus struct {
@@ -51,6 +56,8 @@ type liveStatus struct {
 	WorkerStatus     string
 	AnalyzerStatus   string
 }
+
+var rendererRefreshDebounce = 80 * time.Millisecond
 
 func NewRenderer(w io.Writer, cfg Config) *Renderer {
 	if w == nil {
@@ -81,7 +88,18 @@ func (r *Renderer) Mode() Mode {
 }
 
 func (r *Renderer) HandleEvent(event orchestrator.Event) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if event.Kind != orchestrator.EventWorkerMessageDelta {
+		r.flushPendingBodyLocked()
+	}
 	r.updateStatus(event)
+
+	if event.Kind == orchestrator.EventWorkerMessageDelta {
+		r.enqueueWorkerBodyLocked(event)
+		return
+	}
 
 	switch r.mode {
 	case ModeLive:
@@ -93,14 +111,22 @@ func (r *Renderer) HandleEvent(event orchestrator.Event) {
 }
 
 func (r *Renderer) PrintHelp() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	if r.language == "zh" {
-		r.writeLine("提示: 可用命令: /help, /status, /quit。普通文本会进入下一轮主 worker prompt。")
+		r.writeLine("提示: 可用命令: /help /status /quit。普通输入会排队到下一轮 worker。")
 		return
 	}
-	r.writeLine("Info: Commands: /help, /status, /quit. Plain text is queued for the next worker prompt.")
+	r.writeLine("Info: Commands: /help /status /quit. Text is queued for the next worker round.")
 }
 
 func (r *Renderer) PrintStatusSnapshot() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.flushPendingBodyLocked()
+
 	if r.language == "zh" {
 		r.writeLine(fmt.Sprintf("%s run=%s round=%d phase=%s queued=%s elapsed=%s",
 			r.decorateLabel("状态:", "1;33"),
@@ -136,6 +162,10 @@ func (r *Renderer) PrintStatusSnapshot() {
 }
 
 func (r *Renderer) PrintInfo(message string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.flushPendingBodyLocked()
 	r.writeLine(r.prefixLabel(r.infoLabel(), clampPreview(message, r.width)))
 }
 
@@ -175,8 +205,10 @@ func (r *Renderer) updateStatus(event orchestrator.Event) {
 	if event.StateDir != "" {
 		r.status.StateDir = event.StateDir
 	}
-	if hint := firstNonEmpty(event.NextActionPreview, event.Reason, event.Preview, event.Message); hint != "" {
-		r.status.Hint = clampPreview(hint, r.width-12)
+	if event.Kind != orchestrator.EventWorkerMessageDelta {
+		if hint := firstNonEmpty(event.NextActionPreview, event.Reason, event.Preview, event.Message); hint != "" {
+			r.status.Hint = clampPreview(hint, r.width-12)
+		}
 	}
 
 	switch event.Kind {
@@ -207,6 +239,78 @@ func (r *Renderer) renderSummary(event orchestrator.Event) {
 	}
 }
 
+func (r *Renderer) enqueueWorkerBodyLocked(event orchestrator.Event) {
+	text := firstNonEmpty(event.Message, event.FullMessage, event.Preview)
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+
+	if event.Round > 0 {
+		r.lastStreamedRound = event.Round
+	}
+	r.pendingBody.WriteString(text)
+	r.lastBodyUpdate = time.Now()
+	r.scheduleBodyFlushLocked()
+}
+
+func (r *Renderer) scheduleBodyFlushLocked() {
+	if r.bodyFlushTimer == nil {
+		r.bodyFlushTimer = time.AfterFunc(rendererRefreshDebounce, r.flushPendingBodyIfQuiet)
+		return
+	}
+	if !r.bodyFlushTimer.Stop() {
+		// The callback may already be running; the quiet check there prevents duplicate output.
+	}
+	r.bodyFlushTimer.Reset(rendererRefreshDebounce)
+}
+
+func (r *Renderer) flushPendingBodyIfQuiet() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if time.Since(r.lastBodyUpdate) < rendererRefreshDebounce {
+		if r.bodyFlushTimer != nil {
+			r.bodyFlushTimer.Reset(rendererRefreshDebounce)
+		}
+		return
+	}
+
+	r.flushPendingBodyLocked()
+}
+
+func (r *Renderer) flushPendingBodyLocked() {
+	text := r.pendingBody.String()
+	if strings.TrimSpace(text) == "" {
+		r.pendingBody.Reset()
+		r.stopBodyFlushTimerLocked()
+		return
+	}
+
+	r.pendingBody.Reset()
+	r.stopBodyFlushTimerLocked()
+
+	for _, line := range wrapRenderLines(text, r.width) {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		r.writeLine(line)
+		if r.mode == ModeLive {
+			r.summaryLineCount++
+		}
+	}
+}
+
+func (r *Renderer) stopBodyFlushTimerLocked() {
+	if r.bodyFlushTimer == nil {
+		return
+	}
+	if !r.bodyFlushTimer.Stop() {
+		select {
+		default:
+		}
+	}
+}
+
 func (r *Renderer) summaryLines(event orchestrator.Event) []string {
 	lines := r.assistantMessageLines(event)
 
@@ -216,9 +320,6 @@ func (r *Renderer) summaryLines(event orchestrator.Event) []string {
 		return lines
 	case orchestrator.EventUserMessageQueued:
 		lines = append(lines, r.formatQueuedInput(event))
-		return lines
-	case orchestrator.EventWorkerMessageDelta:
-		lines = append(lines, r.formatWorkerStreaming(event)...)
 		return lines
 	case orchestrator.EventWorkerTurnCompleted:
 		lines = append(lines, r.formatWorkerCompleted(event))
@@ -258,6 +359,9 @@ func (r *Renderer) assistantMessageLines(event orchestrator.Event) []string {
 		r.lastStreamedRound = event.Round
 	}
 	if event.Kind == orchestrator.EventWorkerTurnCompleted && event.Round > 0 && event.Round == r.lastStreamedRound {
+		return nil
+	}
+	if event.AssistantRole == "analyzer" && !r.verbose {
 		return nil
 	}
 	if strings.TrimSpace(event.FullMessage) == "" {
@@ -329,22 +433,6 @@ func (r *Renderer) formatWorkerCompleted(event orchestrator.Event) string {
 		return fmt.Sprintf("%s (%s): %s", strings.TrimSuffix(label, ":"), event.StopReason, clampPreview(event.Preview, r.width))
 	}
 	return r.prefixLabel(label, clampPreview(event.Preview, r.width))
-}
-
-func (r *Renderer) formatWorkerStreaming(event orchestrator.Event) []string {
-	text := firstNonEmpty(event.Message, event.FullMessage, event.Preview)
-	if strings.TrimSpace(text) == "" {
-		return nil
-	}
-
-	var lines []string
-	for _, line := range splitLines(text) {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		lines = append(lines, r.prefixLabel(r.workerStreamingLabel(), clampPreview(line, r.width)))
-	}
-	return lines
 }
 
 func (r *Renderer) formatAnalyzerDecision(event orchestrator.Event) string {
@@ -424,6 +512,34 @@ func firstNonEmpty(values ...string) string {
 func splitLines(text string) []string {
 	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 	return strings.Split(normalized, "\n")
+}
+
+func wrapRenderLines(text string, width int) []string {
+	rawLines := splitLines(text)
+	if len(rawLines) == 0 {
+		return nil
+	}
+
+	limit := width
+	if limit <= 0 {
+		limit = 80
+	}
+
+	var lines []string
+	for _, raw := range rawLines {
+		if raw == "" {
+			continue
+		}
+		runes := []rune(raw)
+		for len(runes) > limit {
+			lines = append(lines, string(runes[:limit]))
+			runes = runes[limit:]
+		}
+		if len(runes) > 0 {
+			lines = append(lines, string(runes))
+		}
+	}
+	return lines
 }
 
 func maxInt(a, b int) int {
@@ -534,13 +650,6 @@ func (r *Renderer) workerCompletedLabel() string {
 		return "Worker 完成:"
 	}
 	return "Worker completed:"
-}
-
-func (r *Renderer) workerStreamingLabel() string {
-	if r.language == "zh" {
-		return "Worker 实时输出:"
-	}
-	return "Worker streaming:"
 }
 
 func (r *Renderer) assistantMessageLabel(role string) string {

@@ -460,16 +460,16 @@ func (l *lineInput) promptLabel() string {
 
 func (l *lineInput) inputHelpText() string {
 	if l.language == "zh" {
-		return "普通文本会加入下一轮 worker 输入。"
+		return "普通输入会排队到下一轮 worker。"
 	}
-	return "plain text queues a message for the next worker round."
+	return "Text is queued for the next worker round."
 }
 
 func (l *lineInput) helpText() string {
 	if l.language == "zh" {
-		return "可用命令: /help /status /quit"
+		return "可用命令: /help /status /quit。普通输入会排队到下一轮 worker。"
 	}
-	return "Commands: /help /status /quit"
+	return "Commands: /help /status /quit. Text is queued for the next worker round."
 }
 
 func newEventPrinter(w io.Writer) func(orchestrator.Event) {
@@ -541,9 +541,9 @@ func terminalWidth() int {
 
 func interactiveEnabledMessage(language string) string {
 	if language == "zh" {
-		return "运行中可直接输入补充文本；/help 查看命令，/status 查看状态，/quit 在本轮结束后停止。"
+		return "运行中可直接输入补充文本；/help 查看命令，/status 查看状态，/quit 会在当前轮结束后停止。"
 	}
-	return "Type plain text to queue supplemental input; use /help for commands, /status for a snapshot, or /quit to stop after the current round."
+	return "Type text to queue it for the next worker round; use /help for commands, /status for a snapshot, or /quit to stop after the current round."
 }
 
 func interactiveDisabledMessage(language string) string {
@@ -555,7 +555,7 @@ func interactiveDisabledMessage(language string) string {
 
 func quitRequestedMessage(language string) string {
 	if language == "zh" {
-		return "已收到 /quit，请求会在本轮结束后生效。"
+		return "已收到 /quit，请求会在当前轮结束后生效。"
 	}
 	return "quit requested; the run will stop after the current round."
 }

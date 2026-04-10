@@ -670,7 +670,8 @@ func TestNewLineInputPrintsPromptAndQueuedConfirmation(t *testing.T) {
 
 	got := uiOut.String()
 	for _, want := range []string{
-		"Input: plain text queues a message for the next worker round.",
+		"Input: Text is queued for the next worker round.",
+		"Commands: /help /status /quit",
 		"Queued: ship it",
 	} {
 		if !strings.Contains(got, want) {
@@ -734,13 +735,47 @@ func TestNewLineInputHandlesReservedCommandsAndQuitState(t *testing.T) {
 	}
 
 	rendered := uiOut.String()
-	for _, want := range []string{"[help]", "[status]", "[quit]", "输入: 普通文本会加入下一轮 worker 输入。", "已排队: 继续推进"} {
+	for _, want := range []string{"[help]", "[status]", "[quit]", "输入: 普通输入会排队到下一轮 worker。", "命令: /help /status /quit", "已排队: 继续推进"} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("interactive output missing %q\n%s", want, rendered)
 		}
 	}
 	if strings.Count(rendered, "你 > ") != 5 {
 		t.Fatalf("prompt count = %d, want 5\n%s", strings.Count(rendered, "你 > "), rendered)
+	}
+}
+
+func TestInteractiveMessagesUseUnifiedRoundCopy(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		language string
+		enabled  string
+		disabled string
+		quit     string
+	}{
+		{
+			language: "en",
+			enabled:  "Type text to queue it for the next worker round; use /help for commands, /status for a snapshot, or /quit to stop after the current round.",
+			disabled: "interactive input is disabled for this run because the initial task was read from stdin via --task -.",
+			quit:     "quit requested; the run will stop after the current round.",
+		},
+		{
+			language: "zh",
+			enabled:  "运行中可直接输入补充文本；/help 查看命令，/status 查看状态，/quit 会在当前轮结束后停止。",
+			disabled: "本次运行禁用交互输入，因为初始任务使用了 --task - 从 stdin 读取。",
+			quit:     "已收到 /quit，请求会在当前轮结束后生效。",
+		},
+	} {
+		if got := interactiveEnabledMessage(tc.language); got != tc.enabled {
+			t.Fatalf("%s enabled = %q, want %q", tc.language, got, tc.enabled)
+		}
+		if got := interactiveDisabledMessage(tc.language); got != tc.disabled {
+			t.Fatalf("%s disabled = %q, want %q", tc.language, got, tc.disabled)
+		}
+		if got := quitRequestedMessage(tc.language); got != tc.quit {
+			t.Fatalf("%s quit = %q, want %q", tc.language, got, tc.quit)
+		}
 	}
 }
 

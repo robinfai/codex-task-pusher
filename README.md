@@ -4,6 +4,10 @@
 
 `--cwd` must point to an existing absolute directory.
 
+## Requirements
+
+- Go `1.22` or newer
+
 ## Usage
 
 ```bash
@@ -29,10 +33,10 @@ printf '%s\n' "Implement the feature end to end" | \
 ## Runtime Output And Manual Input
 
 - Progress events are printed to `stderr` while the run is active.
-- Main worker text is streamed to `stderr` during active worker turns, grouped by newline and a short quiet window.
+- Main worker text is streamed to `stderr` during active worker turns as a debounced continuous body instead of per-chunk event lines.
 - Final summary is printed to `stdout`.
 - When the initial task is provided via `--task "<text>"`, you can type extra lines into stdin while the process is running.
-- Each non-empty line is queued as a supplemental instruction for the main worker agent and is attached to the next worker prompt.
+- Each non-empty line is queued as a supplemental instruction for the main worker agent and is attached to the next worker round.
 - If you use `--task -`, stdin is consumed for the initial task, so interactive line input is not available in that run.
 
 ## Saved State

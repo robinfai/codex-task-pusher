@@ -9,6 +9,10 @@ import (
 	"github.com/robinfai/codex-task-pusher/internal/orchestrator"
 )
 
+func waitForRenderFlush() {
+	time.Sleep(140 * time.Millisecond)
+}
+
 func TestLiveModeFallsBackToPlainWithoutTTY(t *testing.T) {
 	t.Parallel()
 
@@ -68,7 +72,7 @@ func TestPlainRendererWritesHumanReadableProgress(t *testing.T) {
 	}
 }
 
-func TestPlainRendererOutputsAssistantMessagesAndStructuredLines(t *testing.T) {
+func TestPlainRendererOutputsWorkerAssistantMessagesAndAnalyzerSummary(t *testing.T) {
 	t.Parallel()
 
 	var out bytes.Buffer
@@ -102,9 +106,6 @@ func TestPlainRendererOutputsAssistantMessagesAndStructuredLines(t *testing.T) {
 		"Implemented the worker output.",
 		"Still polishing the analyzer path.",
 		"Worker completed (end_turn): Implemented the worker output. Still polishing the analyzer path.",
-		"Analyzer assistant:",
-		"{\"decision\":\"continue\",",
-		"\"reason\":\"One more polish step remains.\"}",
 		"Analyzer decided to continue: One more polish step remains.",
 		"Next: Tighten the renderer output.",
 	} {
@@ -112,9 +113,18 @@ func TestPlainRendererOutputsAssistantMessagesAndStructuredLines(t *testing.T) {
 			t.Fatalf("output missing %q\n%s", want, got)
 		}
 	}
+	for _, unwanted := range []string{
+		"Analyzer assistant:",
+		"{\"decision\":\"continue\",",
+		"\"reason\":\"One more polish step remains.\"}",
+	} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("output should suppress analyzer JSON by default, found %q\n%s", unwanted, got)
+		}
+	}
 }
 
-func TestPlainRendererShowsWorkerStreamingLines(t *testing.T) {
+func TestPlainRendererDebouncesWorkerStreamingIntoContinuousBody(t *testing.T) {
 	t.Parallel()
 
 	var out bytes.Buffer
@@ -126,17 +136,28 @@ func TestPlainRendererShowsWorkerStreamingLines(t *testing.T) {
 		Width:    80,
 	})
 
-	renderer.HandleEvent(orchestrator.Event{Kind: orchestrator.EventWorkerMessageDelta, Round: 2, Message: "Inspecting orchestrator event flow"})
-	renderer.HandleEvent(orchestrator.Event{Kind: orchestrator.EventWorkerMessageDelta, Round: 2, Message: "Wiring quiet-window flush"})
+	renderer.HandleEvent(orchestrator.Event{
+		Kind:    orchestrator.EventWorkerStarted,
+		RunID:   "run-1",
+		Round:   2,
+		Phase:   "worker",
+		Preview: "Implement the renderer",
+	})
+	renderer.HandleEvent(orchestrator.Event{Kind: orchestrator.EventWorkerMessageDelta, Round: 2, Message: "Inspecting orchestrator "})
+	renderer.HandleEvent(orchestrator.Event{Kind: orchestrator.EventWorkerMessageDelta, Round: 2, Message: "event flow"})
+
+	if out.Len() != 0 {
+		t.Fatalf("worker body should wait for debounce flush, got output:\n%s", out.String())
+	}
+
+	waitForRenderFlush()
 
 	got := out.String()
-	for _, want := range []string{
-		"Worker streaming: Inspecting orchestrator event flow",
-		"Worker streaming: Wiring quiet-window flush",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("output missing %q\n%s", want, got)
-		}
+	if !strings.Contains(got, "Inspecting orchestrator event flow") {
+		t.Fatalf("output missing debounced worker body\n%s", got)
+	}
+	if strings.Contains(got, "Worker streaming:") {
+		t.Fatalf("output should not use worker streaming labels\n%s", got)
 	}
 }
 
@@ -175,7 +196,7 @@ func TestWorkerCompletedDoesNotRepeatFullWorkerBodyAfterStreaming(t *testing.T) 
 	}
 }
 
-func TestLiveRendererAppendsWorkerStreamingLinesBelowHeader(t *testing.T) {
+func TestLiveRendererAppendsContinuousWorkerBodyBelowHeader(t *testing.T) {
 	t.Parallel()
 
 	var out bytes.Buffer
@@ -204,13 +225,37 @@ func TestLiveRendererAppendsWorkerStreamingLinesBelowHeader(t *testing.T) {
 		Phase:   "worker",
 		Message: "Streaming the latest worker line",
 	})
+	waitForRenderFlush()
 
 	got := out.String()
-	if !strings.Contains(got, "Worker streaming: Streaming the latest worker line") {
-		t.Fatalf("live output missing worker streaming line\n%s", got)
+	if !strings.Contains(got, "Streaming the latest worker line") {
+		t.Fatalf("live output missing worker body\n%s", got)
+	}
+	if strings.Contains(got, "Worker streaming:") {
+		t.Fatalf("live output should not use worker streaming labels\n%s", got)
 	}
 	if !strings.Contains(got, "\x1b[1;33mRun:\x1b[0m run-1") {
 		t.Fatalf("live output missing header redraw\n%s", got)
+	}
+}
+
+func TestRendererPrintHelpUsesUnifiedInteractionCopy(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	renderer := NewRenderer(&out, Config{
+		Mode:     ModePlain,
+		Language: "en",
+		IsTTY:    false,
+		Styled:   false,
+		Width:    80,
+	})
+
+	renderer.PrintHelp()
+
+	got := out.String()
+	if !strings.Contains(got, "Commands: /help /status /quit. Text is queued for the next worker round.") {
+		t.Fatalf("help output = %q", got)
 	}
 }
 
